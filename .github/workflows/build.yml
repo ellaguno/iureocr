@@ -37,9 +37,9 @@ jobs:
             orden: 2
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -170,14 +170,14 @@ jobs:
 
       - name: Subir el MSIX para la Store
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: msix-store
           path: msix/store/*
 
       - name: Subir el MSIX de prueba
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: msix-prueba
           path: msix/prueba/*
@@ -214,7 +214,7 @@ jobs:
       - name: Subir los instaladores como artefacto para SignPath
         id: artefacto_sin_firmar
         if: steps.sin_firmar.outputs.hay != '' && steps.sin_firmar.outputs.hay != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sin-firmar-${{ matrix.name }}
           path: sin-firmar/*
@@ -223,7 +223,7 @@ jobs:
       - name: Firmar con SignPath
         id: signpath
         if: steps.artefacto_sin_firmar.outputs.artifact-id != ''
-        uses: signpath/github-action-submit-signing-request@v1
+        uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -294,7 +294,7 @@ jobs:
           gh release upload "$TAG" dist-release/* --clobber
 
       - name: Publicar artefactos de compilación
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: iureocr-${{ matrix.name }}
           if-no-files-found: ignore
@@ -306,8 +306,8 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Generar latest.json
