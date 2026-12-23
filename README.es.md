@@ -355,6 +355,10 @@ máquina. En concreto, IureOCR sólo se conecta a:
 No recopila telemetría ni estadísticas de uso. Detalle completo en [PRIVACY.md](PRIVACY.md). Las credenciales se guardan en el llavero del
 sistema operativo, nunca en archivos de configuración.
 
+## Apoya este proyecto
+
+☕ Si este proyecto te sirve, puedes apoyarlo: [cómprame un café](https://buymeacoffee.com/ellaguno).
+
 ## Licencia
 
 Apache License 2.0 (ver [LICENSE](LICENSE)). Tesseract (Apache-2.0), pdfium (BSD-3) y los

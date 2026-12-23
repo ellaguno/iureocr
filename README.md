@@ -351,6 +351,10 @@ Specifically, IureOCR connects only to:
 It collects no telemetry and no usage statistics. Full details in [PRIVACY.md](PRIVACY.md). Credentials are stored in the operating
 system keychain, never in configuration files.
 
+## Support this project
+
+☕ If you find this project useful, you can support it: [buy me a coffee](https://buymeacoffee.com/ellaguno).
+
 ## License
 
 Apache License 2.0 (see [LICENSE](LICENSE)). Tesseract (Apache-2.0), pdfium (BSD-3) and the
