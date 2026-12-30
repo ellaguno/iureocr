@@ -146,6 +146,7 @@ equipo sólo sale el texto que el agente decide leer.
 | Herramienta | Qué hace |
 | --- | --- |
 | `ocr_file` | OCR de un PDF escaneado o una imagen; deja el PDF buscable y el `.txt` junto al original y devuelve el texto |
+| `ocr_text` | OCR que sólo devuelve el texto, por rango de páginas: no crea ningún archivo. En un PDF mixto reconoce nada más las páginas escaneadas |
 | `extract_text` | Lee la capa de texto de un PDF por rango de páginas (o un `.txt`), para documentos largos |
 | `pdf_info` | Páginas, tamaños y si el PDF ya tiene texto |
 | `render_page` | Una página como imagen, para que el modelo vea firmas, sellos o tablas |

@@ -34,40 +34,89 @@ pub fn page_sizes(pdfium: &pdfium_render::prelude::Pdfium, path: &Path) -> Resul
         .collect())
 }
 
-/// Texto de la capa de texto de las páginas `from..=to` (1-based, recortadas al total).
-/// Devuelve el total de páginas y el texto de cada página pedida.
-pub fn page_texts(
+/// Recorre la capa de texto de las páginas `from..=to` (1-based, recortadas al total) y
+/// devuelve el total de páginas. Cada página se extrae justo antes de dársela a `visit`,
+/// que devuelve `false` para no seguir: en un documento largo, leer sólo lo que se va a
+/// usar es la diferencia entre milisegundos y segundos.
+pub fn visit_texts(
     pdfium: &pdfium_render::prelude::Pdfium,
     path: &Path,
     from: usize,
     to: usize,
-) -> Result<(usize, Vec<(usize, String)>)> {
+    mut visit: impl FnMut(usize, String) -> bool,
+) -> Result<usize> {
     let doc = pdfium.load_pdf_from_file(path, None).map_err(|e| {
         anyhow!(tr!(
             "Could not open the PDF: {e}",
             "No se pudo abrir el PDF: {e}"
         ))
     })?;
-    let total = doc.pages().len() as usize;
-    let from = from.max(1);
-    let to = to.min(total);
-    let mut out = Vec::new();
-    for (i, page) in doc.pages().iter().enumerate() {
-        let n = i + 1;
-        if n < from {
-            continue;
-        }
-        if n > to {
+    let pages = doc.pages();
+    let total = pages.len() as usize;
+    for n in from.max(1)..=to.min(total) {
+        let text = pages
+            .get((n - 1) as pdfium_render::prelude::PdfPageIndex)
+            .map(|p| page_text(&p))
+            .unwrap_or_default();
+        if !visit(n, text) {
             break;
         }
-        // pdfium separa las líneas con \r\n en todos los sistemas.
-        let text = page
-            .text()
-            .map(|t| t.all().replace("\r\n", "\n"))
-            .unwrap_or_default();
-        out.push((n, text));
     }
-    Ok((total, out))
+    Ok(total)
+}
+
+/// Texto de una página; pdfium separa las líneas con \r\n en todos los sistemas.
+pub fn page_text(page: &pdfium_render::prelude::PdfPage) -> String {
+    page.text()
+        .map(|t| t.all().replace("\r\n", "\n"))
+        .unwrap_or_default()
+}
+
+/// pdfium entrega así el guion con el que acaba una línea, y pega la palabra siguiente.
+const LINE_HYPHEN: char = '\u{2}';
+
+/// Resuelve los guiones de fin de línea. Un guion ahí puede partir una palabra
+/// («transfor-mación») o ser suyo («casas-habitación»), y pdfium no los distingue. Lo dice
+/// el propio documento: si la palabra unida aparece en otra parte, se une; si aparecen las
+/// dos mitades sueltas, el guion se queda; si no hay pistas, se une.
+pub fn resolve_line_hyphens(text: String) -> String {
+    if !text.contains(LINE_HYPHEN) {
+        return text;
+    }
+    let words: std::collections::HashSet<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != LINE_HYPHEN)
+        .filter(|w| !w.is_empty() && !w.contains(LINE_HYPHEN))
+        .map(str::to_lowercase)
+        .collect();
+    let mut parts = text.split(LINE_HYPHEN);
+    let mut out = String::with_capacity(text.len());
+    out.push_str(parts.next().unwrap_or(""));
+    for right in parts {
+        // La mitad izquierda se toma de lo ya resuelto; la derecha acaba donde acabe la palabra.
+        let l = &out[out
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_alphanumeric())
+            .last()
+            .map_or(out.len(), |(i, _)| i)..];
+        let r = &right[..right
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(right.len())];
+        if l.is_empty() || r.is_empty() {
+            // No está entre dos palabras: es basura de una fuente sin tabla Unicode, no un guion.
+            out.push(LINE_HYPHEN);
+        } else if !r.starts_with(char::is_lowercase) {
+            out.push('-');
+        } else {
+            let (l, r) = (l.to_lowercase(), r.to_lowercase());
+            let joined = words.contains(&format!("{l}{r}"));
+            if !joined && words.contains(&l) && words.contains(&r) {
+                out.push('-');
+            }
+        }
+        out.push_str(right);
+    }
+    out
 }
 
 /// Tamaño en píxeles de un archivo de imagen, como una sola página.
@@ -185,9 +234,8 @@ pub fn session_start(input: &Path) -> Result<PathBuf> {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let session = dir.join(format!("{}-{stamp}.pdf", std::process::id()));
-    std::fs::copy(input, &session).with_context(|| {
-        tr!("Could not read {}", "No se pudo leer {}", input.display())
-    })?;
+    std::fs::copy(input, &session)
+        .with_context(|| tr!("Could not read {}", "No se pudo leer {}", input.display()))?;
     Ok(session)
 }
 
@@ -197,7 +245,10 @@ fn check_session(session: &Path) -> Result<()> {
     if session.parent() == Some(dir.as_path()) {
         Ok(())
     } else {
-        Err(anyhow!("no es una sesión de edición: {}", session.display()))
+        Err(anyhow!(
+            "no es una sesión de edición: {}",
+            session.display()
+        ))
     }
 }
 
@@ -555,6 +606,32 @@ mod tests {
 }
 
 #[cfg(test)]
+mod guiones {
+    use super::resolve_line_hyphens as r;
+
+    #[test]
+    fn guiones_de_fin_de_linea() {
+        let f = |s: &str| r(s.to_string());
+        assert_eq!(f("la transfor\u{2}mación total"), "la transformación total");
+        // Las dos mitades existen por su cuenta: es un compuesto.
+        assert_eq!(
+            f("casas\u{2}habitación; dos casas y una habitación"),
+            "casas-habitación; dos casas y una habitación"
+        );
+        // …salvo que la palabra unida también aparezca.
+        assert_eq!(
+            f("compra\u{2}venta: la compra, la venta y la Compraventa"),
+            "compraventa: la compra, la venta y la Compraventa"
+        );
+        assert_eq!(f("XXIX\u{2}N y 2024\u{2}2025"), "XXIX-N y 2024-2025");
+        assert_eq!(f("a\u{2}b\u{2}c"), "abc");
+        // Fuentes sin tabla Unicode: no se toca.
+        assert_eq!(f("\u{4}\u{2}\u{3} x\u{2}"), "\u{4}\u{2}\u{3} x\u{2}");
+        assert_eq!(f("nada"), "nada");
+    }
+}
+
+#[cfg(test)]
 mod hilos {
     use super::*;
 
@@ -600,7 +677,11 @@ mod sesion {
         let step = session_step(&s).unwrap();
         std::fs::write(&step, b"v2").unwrap();
         session_commit(&step, &s).unwrap();
-        assert_eq!(std::fs::read(&original).unwrap(), b"v1", "el original no se toca");
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"v1",
+            "el original no se toca"
+        );
 
         let copy = session_save(&s, &original, false).unwrap();
         assert_ne!(copy, original);

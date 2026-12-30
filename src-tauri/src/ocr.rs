@@ -132,6 +132,47 @@ pub fn pdfium(pdfium_dir: Option<&Path>) -> Result<&'static pdfium_render::prelu
     Ok(PDFIUM.get().expect("pdfium recién inicializado"))
 }
 
+/// Rasteriza una página (la número `n`, para los mensajes) a un JPEG.
+fn rasterize_page(
+    page: &pdfium_render::prelude::PdfPage,
+    n: usize,
+    dpi: u32,
+    quality: u8,
+    out: &Path,
+) -> Result<()> {
+    use pdfium_render::prelude::*;
+    let width_pt = page.width().value;
+    let target_w = ((width_pt * dpi as f32) / 72.0).round().max(200.0) as i32;
+    let cfg = PdfRenderConfig::new().set_target_width(target_w);
+    let bitmap = page.render_with_config(&cfg).map_err(|e| {
+        anyhow!(tr!(
+            "Could not rasterize page {}: {e}",
+            "No se pudo rasterizar la página {}: {e}",
+            n
+        ))
+    })?;
+    let rgb = bitmap
+        .as_image()
+        .map_err(|e| {
+            anyhow!(tr!(
+                "Could not convert page {}: {e}",
+                "No se pudo convertir la página {}: {e}",
+                n
+            ))
+        })?
+        .to_rgb8();
+    let mut f = std::fs::File::create(out)?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, quality);
+    enc.encode_image(&rgb).map_err(|e| {
+        anyhow!(tr!(
+            "Could not save page {}: {e}",
+            "No se pudo guardar la página {}: {e}",
+            n
+        ))
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize(
     input: &Path,
@@ -143,8 +184,6 @@ fn rasterize(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(Vec<PathBuf>, usize, usize)> {
-    use pdfium_render::prelude::*;
-
     let doc = pdfium.load_pdf_from_file(input, None).map_err(|e| {
         anyhow!(tr!(
             "Could not open the PDF: {e}",
@@ -173,47 +212,22 @@ fn rasterize(
     let mut files = Vec::with_capacity(total);
     for (i, page) in doc.pages().iter().enumerate() {
         check_cancel(cancel)?;
-        let width_pt = page.width().value;
-        let target_w = ((width_pt * dpi as f32) / 72.0).round().max(200.0) as i32;
-        let cfg = PdfRenderConfig::new().set_target_width(target_w);
-        let bitmap = page.render_with_config(&cfg).map_err(|e| {
-            anyhow!(tr!(
-                "Could not rasterize page {}: {e}",
-                "No se pudo rasterizar la página {}: {e}",
-                i + 1
-            ))
-        })?;
-        let rgb = bitmap
-            .as_image()
-            .map_err(|e| {
-                anyhow!(tr!(
-                    "Could not convert page {}: {e}",
-                    "No se pudo convertir la página {}: {e}",
-                    i + 1
-                ))
-            })?
-            .to_rgb8();
         let out = dir.join(format!("p{:05}.jpg", i + 1));
-        let mut f = std::fs::File::create(&out)?;
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, quality);
-        enc.encode_image(&rgb).map_err(|e| {
-            anyhow!(tr!(
-                "Could not save page {}: {e}",
-                "No se pudo guardar la página {}: {e}",
-                i + 1
-            ))
-        })?;
+        rasterize_page(&page, i + 1, dpi, quality, &out)?;
         files.push(out);
         progress("render", i + 1, total);
     }
     Ok((files, existing, total))
 }
 
-/// Ejecuta Tesseract sobre `inputs` (imágenes) y deja `<outbase>.pdf` y `<outbase>.txt`.
+/// Ejecuta Tesseract sobre `inputs` (imágenes) y deja `<outbase>.txt` y, si se pide,
+/// `<outbase>.pdf`.
+#[allow(clippy::too_many_arguments)]
 fn run_tesseract(
     tess: &Tesseract,
     inputs: &[PathBuf],
     outbase: &Path,
+    pdf: bool,
     languages: &str,
     dpi: u32,
     progress: Progress,
@@ -249,7 +263,10 @@ fn run_tesseract(
     }
     // Los nombres «pdf» y «txt» son archivos de configuración de `tessdata/configs/`,
     // que no existen en la carpeta de modelos empaquetada; se piden como variables.
-    cmd.args(["-c", "tessedit_create_pdf=1", "-c", "tessedit_create_txt=1"]);
+    cmd.args(["-c", "tessedit_create_txt=1"]);
+    if pdf {
+        cmd.args(["-c", "tessedit_create_pdf=1"]);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -366,9 +383,7 @@ pub fn run(
         )
     })?;
 
-    let work = std::env::temp_dir().join(format!("iureocr-{}", req.job_id));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let work = work_dir(&req.job_id)?;
     let result = run_in(req, tess, pdfium_dir, &work, &stem, progress, cancel);
     let _ = std::fs::remove_dir_all(&work);
     let mut out = result?;
@@ -414,10 +429,7 @@ fn run_in(
     } else if is_image(&req.input) {
         vec![req.input.clone()]
     } else {
-        return Err(anyhow!(tr!(
-            "Unsupported format: only PDF and images (JPG, PNG, TIFF, BMP, WEBP)",
-            "Formato no admitido: sólo PDF e imágenes (JPG, PNG, TIFF, BMP, WEBP)"
-        )));
+        return Err(unsupported());
     };
 
     let outbase = work.join("salida");
@@ -425,6 +437,7 @@ fn run_in(
         tess,
         &inputs,
         &outbase,
+        true,
         &req.languages,
         req.dpi,
         progress,
@@ -464,6 +477,191 @@ fn run_in(
         elapsed_secs: 0.0,
         note,
     })
+}
+
+/// Carpeta temporal de un trabajo, vacía. Guarda imágenes de las páginas: en Linux y macOS
+/// sólo la puede leer el usuario.
+fn work_dir(job_id: &str) -> Result<PathBuf> {
+    let work = std::env::temp_dir().join(format!("iureocr-{job_id}"));
+    let _ = std::fs::remove_dir_all(&work);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&work)?;
+    Ok(work)
+}
+
+pub struct TextRequest {
+    pub job_id: String,
+    pub input: PathBuf,
+    pub languages: String,
+    pub dpi: u32,
+    pub jpeg_quality: u8,
+    /// Rango de páginas (1-based, recortado al total).
+    pub from: usize,
+    pub to: usize,
+    /// Reconocer también las páginas que ya tienen capa de texto.
+    pub force: bool,
+}
+
+/// Una página leída por `read_text`.
+pub struct TextPage {
+    pub number: usize,
+    pub text: String,
+    /// `false` si el texto es el que ya traía el PDF.
+    pub ocr: bool,
+}
+
+/// Lee el texto de un escaneo **sin dejar ningún archivo**: sólo usa una carpeta temporal,
+/// que se borra al terminar. En un PDF mixto se reconocen nada más las páginas sin capa de
+/// texto. `visit` recibe las páginas en orden y devuelve `false` para no seguir. Devuelve el
+/// total de páginas del documento.
+pub fn read_text(
+    req: &TextRequest,
+    tess: &Tesseract,
+    pdfium_dir: Option<&Path>,
+    progress: Progress,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(TextPage) -> bool,
+) -> Result<usize> {
+    let work = work_dir(&req.job_id)?;
+    let result = if is_pdf(&req.input) {
+        pdfium(pdfium_dir).and_then(|p| read_pdf(req, tess, p, &work, progress, cancel, visit))
+    } else if is_image(&req.input) {
+        read_image(req, tess, &work, progress, cancel, visit)
+    } else {
+        Err(unsupported())
+    };
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn read_image(
+    req: &TextRequest,
+    tess: &Tesseract,
+    work: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(TextPage) -> bool,
+) -> Result<usize> {
+    let texts = recognize(req, tess, &req.input, work, progress, cancel)?;
+    let total = texts.len();
+    for (i, text) in texts.into_iter().enumerate() {
+        let number = i + 1;
+        if number < req.from {
+            continue;
+        }
+        let page = TextPage {
+            number,
+            text,
+            ocr: true,
+        };
+        if number > req.to || !visit(page) {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn read_pdf(
+    req: &TextRequest,
+    tess: &Tesseract,
+    pdfium: &pdfium_render::prelude::Pdfium,
+    work: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(TextPage) -> bool,
+) -> Result<usize> {
+    let from = req.from.max(1);
+    let mut number = from;
+    // De una en una: arrancar Tesseract pesa poco frente a reconocer una página, y así no se
+    // reconocen páginas que luego no caben en la respuesta.
+    loop {
+        check_cancel(cancel)?;
+        let image = work.join("pagina.jpg");
+        // El documento se cierra antes de reconocer: mientras está abierto, pdfium queda
+        // tomado y las demás herramientas esperarían a que acabe todo el OCR.
+        let (total, existing) = {
+            let doc = pdfium.load_pdf_from_file(&req.input, None).map_err(|e| {
+                anyhow!(tr!(
+                    "Could not open the PDF: {e}",
+                    "No se pudo abrir el PDF: {e}"
+                ))
+            })?;
+            let total = doc.pages().len() as usize;
+            if number > req.to.min(total) {
+                return Ok(total);
+            }
+            let page = doc
+                .pages()
+                .get((number - 1) as pdfium_render::prelude::PdfPageIndex)
+                .map_err(|e| {
+                    anyhow!(tr!(
+                        "Could not read page {number}: {e}",
+                        "No se pudo leer la página {number}: {e}"
+                    ))
+                })?;
+            let text = crate::pdf::page_text(&page);
+            let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+            if req.force || chars < TEXT_LAYER_MIN_CHARS {
+                rasterize_page(&page, number, req.dpi, req.jpeg_quality, &image)?;
+                (total, None)
+            } else {
+                (total, Some(text))
+            }
+        };
+        let ocr = existing.is_none();
+        let text = match existing {
+            Some(text) => text,
+            // El avance se informa por página terminada, no por lo que anuncia Tesseract.
+            None => recognize(req, tess, &image, work, &|_, _, _| {}, cancel)?.concat(),
+        };
+        progress("ocr", number + 1 - from, req.to.min(total) + 1 - from);
+        if !visit(TextPage { number, text, ocr }) {
+            return Ok(total);
+        }
+        number += 1;
+    }
+}
+
+/// Reconoce una imagen y devuelve el texto de cada página (un TIFF puede traer varias).
+fn recognize(
+    req: &TextRequest,
+    tess: &Tesseract,
+    input: &Path,
+    work: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    let outbase = work.join("salida");
+    run_tesseract(
+        tess,
+        &[input.to_path_buf()],
+        &outbase,
+        false,
+        &req.languages,
+        req.dpi,
+        progress,
+        cancel,
+    )?;
+    let text = std::fs::read_to_string(outbase.with_extension("txt"))?;
+    Ok(split_pages(&text))
+}
+
+/// Tesseract termina cada página con un salto de página (U+000C).
+fn split_pages(text: &str) -> Vec<String> {
+    let mut pages: Vec<String> = text.split('\u{c}').map(str::to_string).collect();
+    if pages.last().is_some_and(|p| p.trim().is_empty()) {
+        pages.pop();
+    }
+    pages
+}
+
+fn unsupported() -> anyhow::Error {
+    anyhow!(tr!(
+        "Unsupported format: only PDF and images (JPG, PNG, TIFF, BMP, WEBP)",
+        "Formato no admitido: sólo PDF e imágenes (JPG, PNG, TIFF, BMP, WEBP)"
+    ))
 }
 
 /// Un trabajo para el hilo trabajador.
@@ -555,6 +753,14 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn separa_las_paginas_de_tesseract() {
+        assert_eq!(split_pages("uno\n\u{c}dos\n\u{c}"), ["uno\n", "dos\n"]);
+        // Una página en blanco cuenta: si no, se correría el texto de las siguientes.
+        assert_eq!(split_pages("\u{c}dos\u{c}"), ["", "dos"]);
+        assert_eq!(split_pages("uno\u{c}\u{c}"), ["uno", ""]);
+    }
+
     /// Prueba de extremo a extremo con un PDF real: `IUREOCR_TEST_PDF=/ruta/escaneo.pdf cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -600,6 +806,9 @@ mod tests {
             again.skipped,
             "el PDF con OCR debería detectarse como «ya tiene texto»"
         );
-        assert_eq!(again.pages, 2, "al omitirse también se informan las páginas");
+        assert_eq!(
+            again.pages, 2,
+            "al omitirse también se informan las páginas"
+        );
     }
 }
