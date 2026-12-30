@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Texto que se devuelve por omisión en una respuesta. Un documento largo se lee por
 /// partes con `extract_text`.
@@ -37,12 +38,17 @@ struct Server {
 }
 
 pub fn serve(settings: Settings, resource_dir: Option<PathBuf>) -> i32 {
-    mcp_server::serve(Server {
+    // Restos de un proceso que murió a medio OCR (los recientes pueden ser de otro en marcha).
+    ocr::clean_work_dirs("mcp-", Duration::from_secs(24 * 3600));
+    let code = mcp_server::serve(Server {
         settings,
         resource_dir,
         ocr_lock: Mutex::new(()),
         seq: AtomicU64::new(1),
-    })
+    });
+    // El cliente se fue; quizá a medio OCR.
+    ocr::shutdown(&format!("mcp-{}-", std::process::id()));
+    code
 }
 
 impl Handler for Server {

@@ -87,13 +87,35 @@ fn free_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
     first
 }
 
+/// El proceso se cierra: todo OCR en curso se cancela.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// Detiene los OCR en curso cuyo trabajo empiece por `job_prefix` y espera un momento a que
+/// paren a Tesseract y borren sus carpetas; si no, quedarían trabajando sin nadie que los use.
+pub fn shutdown(job_prefix: &str) {
+    CLOSING.store(true, Ordering::Relaxed);
+    let prefix = format!("iureocr-{job_prefix}");
+    let limit = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < limit && has_dirs(&std::env::temp_dir(), &prefix) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    clean_work_dirs(job_prefix, Duration::ZERO);
+}
+
+fn has_dirs(parent: &Path, prefix: &str) -> bool {
+    std::fs::read_dir(parent).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(prefix))
+    })
+}
+
 /// Error de cancelación. La interfaz lo reconoce por este texto (en cualquier idioma).
 pub fn cancelled_message() -> &'static str {
     lang::pick("Cancelled", "Cancelado")
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || CLOSING.load(Ordering::Relaxed) {
         return Err(anyhow!(cancelled_message()));
     }
     Ok(())
@@ -270,7 +292,9 @@ fn run_tesseract(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    cmd.env("OMP_THREAD_LIMIT", "4");
+    // Un hilo: con más, Tesseract no va más rápido (sus hilos esperan girando) y, si el equipo
+    // está ocupado o hay otro OCR en marcha, una página pasa de segundos a minutos.
+    cmd.env("OMP_THREAD_LIMIT", "1");
     let mut child = cmd.spawn().with_context(|| {
         tr!(
             "Could not run Tesseract at {}",
@@ -311,7 +335,7 @@ fn run_tesseract(
 
     let mut last_reported = 0usize;
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if check_cancel(cancel).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
@@ -477,6 +501,34 @@ fn run_in(
         elapsed_secs: 0.0,
         note,
     })
+}
+
+/// Borra las carpetas temporales cuyo trabajo empiece por `job_prefix` y que tengan al menos
+/// `min_age`. Un proceso que muere a medio OCR deja ahí imágenes de las páginas.
+pub fn clean_work_dirs(job_prefix: &str, min_age: Duration) {
+    clean_dirs(
+        &std::env::temp_dir(),
+        &format!("iureocr-{job_prefix}"),
+        min_age,
+    );
+}
+
+fn clean_dirs(parent: &Path, prefix: &str, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for e in entries.flatten() {
+        // `DirEntry::metadata` no sigue enlaces: sólo carpetas de verdad.
+        let old = e.metadata().is_ok_and(|m| {
+            m.is_dir()
+                && (min_age.is_zero()
+                    || m.modified()
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|a| a >= min_age)))
+        });
+        if old && e.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Carpeta temporal de un trabajo, vacía. Guarda imágenes de las páginas: en Linux y macOS
@@ -752,6 +804,31 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limpia_solo_sus_carpetas() {
+        let dir = std::env::temp_dir().join(format!("iureocr-prueba-{}", std::process::id()));
+        for d in [
+            "iureocr-mcp-7-1",
+            "iureocr-mcp-7-2",
+            "iureocr-mcp-77-1",
+            "otra",
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("iureocr-mcp-7-1").join("p.jpg"), "x").unwrap();
+        clean_dirs(&dir, "iureocr-mcp-", Duration::from_secs(3600));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4, "son recientes");
+        clean_dirs(&dir, "iureocr-mcp-7-", Duration::ZERO);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["iureocr-mcp-77-1", "otra"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn separa_las_paginas_de_tesseract() {

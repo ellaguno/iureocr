@@ -16,6 +16,10 @@ versiones, [SemVer](https://semver.org/lang/es/).
 
 - La carpeta temporal del OCR, que guarda imágenes de las páginas, sólo la puede leer
   el usuario en Linux y macOS.
+- Si el cliente MCP se cierra a medio OCR, se detiene a Tesseract y se borra esa carpeta; al
+  arrancar, también las que hayan quedado de más de un día.
+- Tesseract usa un hilo por página en vez de cuatro. No es más lento, y con el equipo ocupado
+  una página ya no tarda minutos.
 
 ### Corregido
 
