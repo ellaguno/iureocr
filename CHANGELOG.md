@@ -5,6 +5,31 @@ versiones, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+### Añadido
+
+- **`ocr_text` (MCP): leer un escaneo sin crear archivos.** Devuelve sólo el texto,
+  por rango de páginas, y sigue donde se quedó como `extract_text`. En un PDF mixto
+  reconoce nada más las páginas sin capa de texto; `ocrPages` dice cuántas. Sirve a
+  buscadores como IureFiles, que no pueden escribir junto a los originales.
+
+### Cambiado
+
+- La carpeta temporal del OCR, que guarda imágenes de las páginas, sólo la puede leer
+  el usuario en Linux y macOS.
+- Si el cliente MCP se cierra a medio OCR, se detiene a Tesseract y se borra esa carpeta; al
+  arrancar, también las que hayan quedado de más de un día.
+- Tesseract usa un hilo por página en vez de cuatro. No es más lento, y con el equipo ocupado
+  una página ya no tarda minutos.
+
+### Corregido
+
+- **`extract_text` lento en documentos largos.** Cada llamada extraía todas las
+  páginas hasta el final y descartaba las que no cabían; ahora se detiene al llenar
+  la respuesta.
+- **Guiones de fin de línea.** El texto traía el carácter de control U+0002 en lugar
+  del guion («transfor␂mación»). Ahora une la palabra partida y conserva el guion de
+  los compuestos («casas-habitación»), según cómo aparezcan en el propio documento.
+
 ## [0.6.2] — 2026-11-26
 
 ### Añadido

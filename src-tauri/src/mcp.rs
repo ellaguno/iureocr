@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Texto que se devuelve por omisión en una respuesta. Un documento largo se lee por
 /// partes con `extract_text`.
@@ -37,12 +38,17 @@ struct Server {
 }
 
 pub fn serve(settings: Settings, resource_dir: Option<PathBuf>) -> i32 {
-    mcp_server::serve(Server {
+    // Restos de un proceso que murió a medio OCR (los recientes pueden ser de otro en marcha).
+    ocr::clean_work_dirs("mcp-", Duration::from_secs(24 * 3600));
+    let code = mcp_server::serve(Server {
         settings,
         resource_dir,
         ocr_lock: Mutex::new(()),
         seq: AtomicU64::new(1),
-    })
+    });
+    // El cliente se fue; quizá a medio OCR.
+    ocr::shutdown(&format!("mcp-{}-", std::process::id()));
+    code
 }
 
 impl Handler for Server {
@@ -70,6 +76,7 @@ impl Handler for Server {
     fn call(&self, name: &str, args: &Value, call: &Call) -> Result<Reply, CallError> {
         let data = match name {
             "ocr_file" => self.ocr_file(args, call)?,
+            "ocr_text" => self.ocr_text(args, call)?,
             "extract_text" => self.extract_text(args)?,
             "pdf_info" => self.pdf_info(args)?,
             "render_page" => return Ok(Reply::Raw(self.render_page(args)?)),
@@ -91,24 +98,7 @@ impl Server {
     fn ocr_file(&self, args: &Value, call: &Call) -> Result<Value> {
         let input = input_path(args)?;
         let tess = tesseract::locate(self.resource_dir.as_deref())?;
-        let languages = match str_arg(args, "languages") {
-            Some(l) => {
-                let missing: Vec<&str> = l
-                    .split('+')
-                    .filter(|x| !tess.languages.iter().any(|t| t == x))
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(anyhow!(tr!(
-                        "Language not installed: {}. Available: {}",
-                        "Idioma no instalado: {}. Disponibles: {}",
-                        missing.join(", "),
-                        tess.languages.join(", ")
-                    )));
-                }
-                l.to_string()
-            }
-            None => self.settings.languages.clone(),
-        };
+        let languages = self.languages(args, &tess)?;
         let output_dir = match str_arg(args, "output_dir") {
             Some(d) => absolute(d)?,
             None => crate::output_dir_for(&self.settings, &input),
@@ -121,11 +111,7 @@ impl Server {
         let max_chars = max_chars(args);
 
         let req = ocr::Request {
-            job_id: format!(
-                "mcp-{}-{}",
-                std::process::id(),
-                self.seq.fetch_add(1, Ordering::Relaxed)
-            ),
+            job_id: self.job_id(),
             input: input.clone(),
             languages,
             dpi: self.settings.dpi,
@@ -178,12 +164,18 @@ impl Server {
             // Si se omitió porque ya tenía texto, se devuelve ése: el cliente quería el texto.
             let text = match &outcome.txt_path {
                 Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-                None if outcome.skipped => pdf::page_texts(self.pdfium()?, &input, 1, usize::MAX)?
-                    .1
-                    .into_iter()
-                    .map(|(_, t)| t)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
+                None if outcome.skipped => {
+                    let (mut text, mut chars) = (String::new(), 0);
+                    pdf::visit_texts(self.pdfium()?, &input, 1, usize::MAX, |n, t| {
+                        if n > 1 {
+                            text.push_str("\n\n");
+                        }
+                        chars += t.chars().count();
+                        text.push_str(&t);
+                        chars <= max_chars
+                    })?;
+                    pdf::resolve_line_hyphens(text)
+                }
                 None => String::new(),
             };
             let (text, truncated) = cut(&text, max_chars);
@@ -204,57 +196,102 @@ impl Server {
         }
         if ext != "pdf" {
             return Err(anyhow!(tr!(
-                "Only PDF and .txt files have text to extract; use ocr_file for images.",
-                "Sólo los PDF y los .txt tienen texto que extraer; para imágenes usa ocr_file."
+                "Only PDF and .txt files have text to extract; use ocr_text for images.",
+                "Sólo los PDF y los .txt tienen texto que extraer; para imágenes usa ocr_text."
             )));
         }
-        let from = u64_arg(args, "start_page").unwrap_or(1) as usize;
-        let to = u64_arg(args, "end_page")
-            .map(|n| n as usize)
-            .unwrap_or(usize::MAX);
-        let (total, pages) = pdf::page_texts(self.pdfium()?, &input, from, to)?;
-        let mut text = String::new();
-        let mut last = 0;
-        let mut truncated = false;
-        for (n, t) in &pages {
-            let block = format!(
-                "--- {} {n} ---\n{}\n\n",
-                lang::pick("page", "página"),
-                t.trim()
-            );
-            if text.chars().count() + block.chars().count() > max_chars && last > 0 {
-                truncated = true;
-                break;
-            }
-            text.push_str(&block);
-            last = *n;
-        }
-        let chars = pages
-            .iter()
-            .map(|(_, t)| t.chars().filter(|c| !c.is_whitespace()).count())
-            .sum::<usize>();
-        let mut v = json!({
-            "path": input,
-            "totalPages": total,
-            "fromPage": from.max(1).min(total),
-            "toPage": last,
-            "text": text,
-            "truncated": truncated,
-        });
-        if truncated {
-            v["next"] = json!(tr!(
-                "Call again with start_page = {} to continue.",
-                "Vuelve a llamar con start_page = {} para seguir.",
-                last + 1
-            ));
-        }
-        if chars == 0 {
+        let (from, to) = page_range(args);
+        let mut blocks = Blocks::new(max_chars);
+        let total = pdf::visit_texts(self.pdfium()?, &input, from, to, |n, t| blocks.push(n, &t))?;
+        let empty = !blocks.has_text;
+        let mut v = blocks.into_json(&input, total, from);
+        if empty {
             v["note"] = json!(tr!(
-                "These pages have no text layer: it is probably a scan. Use ocr_file.",
-                "Estas páginas no tienen capa de texto: seguramente es un escaneo. Usa ocr_file."
+                "These pages have no text layer: it is probably a scan. Use ocr_text to read it, or ocr_file to also get a searchable PDF.",
+                "Estas páginas no tienen capa de texto: seguramente es un escaneo. Usa ocr_text para leerlo, u ocr_file para tener además un PDF buscable."
             ));
         }
         Ok(v)
+    }
+
+    /// OCR que sólo devuelve el texto: no escribe nada junto al original ni en la carpeta
+    /// de resultados. Es lo que necesita un buscador o quien sólo quiere leer.
+    fn ocr_text(&self, args: &Value, call: &Call) -> Result<Value> {
+        let input = input_path(args)?;
+        let tess = tesseract::locate(self.resource_dir.as_deref())?;
+        let (from, to) = page_range(args);
+        let req = ocr::TextRequest {
+            job_id: self.job_id(),
+            input: input.clone(),
+            languages: self.languages(args, &tess)?,
+            dpi: self.settings.dpi,
+            jpeg_quality: self.settings.jpeg_quality,
+            from,
+            to,
+            force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+        };
+        let progress = |_: &str, current: usize, total: usize| {
+            let message = tr!(
+                "Reading page {current} of {total}",
+                "Leyendo página {current} de {total}"
+            );
+            call.progress(current as f64, Some(total as f64), &message);
+        };
+        let mut blocks = Blocks::new(max_chars(args));
+        let mut ocr_pages = 0;
+        let total = {
+            let _one_at_a_time = self.ocr_lock.lock().unwrap_or_else(|e| e.into_inner());
+            ocr::read_text(
+                &req,
+                &tess,
+                crate::pdfium_dir_in(self.resource_dir.as_deref()).as_deref(),
+                &progress,
+                call.cancel,
+                &mut |p| {
+                    let fits = blocks.push(p.number, &p.text);
+                    ocr_pages += usize::from(fits && p.ocr);
+                    fits
+                },
+            )?
+        };
+        let empty = !blocks.has_text;
+        let mut v = blocks.into_json(&input, total, from);
+        v["ocrPages"] = json!(ocr_pages);
+        if empty {
+            v["note"] = json!(tr!(
+                "No text was recognized: the pages may be blank, blurry, handwritten or in another language.",
+                "No se reconoció texto: las páginas pueden estar en blanco, borrosas, manuscritas o en otro idioma."
+            ));
+        }
+        Ok(v)
+    }
+
+    fn job_id(&self) -> String {
+        format!(
+            "mcp-{}-{}",
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Idiomas pedidos (comprobando que estén instalados) o los de los ajustes.
+    fn languages(&self, args: &Value, tess: &tesseract::Tesseract) -> Result<String> {
+        let Some(l) = str_arg(args, "languages") else {
+            return Ok(self.settings.languages.clone());
+        };
+        let missing: Vec<&str> = l
+            .split('+')
+            .filter(|x| !tess.languages.iter().any(|t| t == x))
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow!(tr!(
+                "Language not installed: {}. Available: {}",
+                "Idioma no instalado: {}. Disponibles: {}",
+                missing.join(", "),
+                tess.languages.join(", ")
+            )));
+        }
+        Ok(l.to_string())
     }
 
     fn pdf_info(&self, args: &Value) -> Result<Value> {
@@ -269,11 +306,11 @@ impl Server {
         }
         let pdfium = self.pdfium()?;
         let sizes = pdf::page_sizes(pdfium, &input)?;
-        let (_, first) = pdf::page_texts(pdfium, &input, 1, 3)?;
-        let chars: usize = first
-            .iter()
-            .map(|(_, t)| t.chars().filter(|c| !c.is_whitespace()).count())
-            .sum();
+        let mut chars = 0;
+        pdf::visit_texts(pdfium, &input, 1, 3, |_, t| {
+            chars += t.chars().filter(|c| !c.is_whitespace()).count();
+            true
+        })?;
         Ok(json!({
             "path": input,
             "kind": "pdf",
@@ -344,7 +381,75 @@ impl Server {
     }
 }
 
+// ------------------------------------------------------------------ texto por páginas
+
+/// Junta páginas enteras hasta un máximo de caracteres (al menos una, aunque se pase).
+struct Blocks {
+    text: String,
+    chars: usize,
+    max_chars: usize,
+    last: usize,
+    truncated: bool,
+    has_text: bool,
+}
+
+impl Blocks {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            text: String::new(),
+            chars: 0,
+            max_chars,
+            last: 0,
+            truncated: false,
+            has_text: false,
+        }
+    }
+
+    /// `false` si la página ya no cupo; no hay que seguir.
+    fn push(&mut self, n: usize, text: &str) -> bool {
+        let text = text.trim();
+        self.has_text |= !text.is_empty();
+        let block = format!("--- {} {n} ---\n{text}\n\n", lang::pick("page", "página"));
+        let chars = block.chars().count();
+        if self.last > 0 && self.chars + chars > self.max_chars {
+            self.truncated = true;
+            return false;
+        }
+        self.text.push_str(&block);
+        self.chars += chars;
+        self.last = n;
+        true
+    }
+
+    fn into_json(self, input: &Path, total: usize, from: usize) -> Value {
+        let mut v = json!({
+            "path": input,
+            "totalPages": total,
+            "fromPage": from.max(1).min(total),
+            "toPage": self.last,
+            "text": pdf::resolve_line_hyphens(self.text),
+            "truncated": self.truncated,
+        });
+        if self.truncated {
+            v["next"] = json!(tr!(
+                "Call again with start_page = {} to continue.",
+                "Vuelve a llamar con start_page = {} para seguir.",
+                self.last + 1
+            ));
+        }
+        v
+    }
+}
+
 // ------------------------------------------------------------------ argumentos
+
+fn page_range(args: &Value) -> (usize, usize) {
+    let page = |key| u64_arg(args, key).map(|n| n as usize);
+    (
+        page("start_page").unwrap_or(1).max(1),
+        page("end_page").unwrap_or(usize::MAX),
+    )
+}
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
@@ -411,6 +516,14 @@ fn extension(p: &Path) -> String {
 fn tools() -> Value {
     let path = json!({"type": "string", "description": lang::pick(
         "Absolute path of the PDF or image.", "Ruta absoluta del PDF o la imagen.")});
+    let languages = json!({"type": "string", "description": lang::pick(
+                        "Tesseract languages joined with +, e.g. spa+eng. Defaults to the app setting. See ocr_languages.",
+                        "Idiomas de Tesseract unidos con +, p. ej. spa+eng. Por omisión, el de los ajustes de la app. Ver ocr_languages.")});
+    let start_page = json!({"type": "integer", "description": lang::pick("First page (1-based, default 1).", "Primera página (desde 1, por omisión 1).")});
+    let end_page = json!({"type": "integer", "description": lang::pick("Last page (default: the last one).", "Última página (por omisión, la última).")});
+    let page_max_chars = json!({"type": "integer", "description": lang::pick(
+                        "Maximum characters to return (default 20000); the response says where to continue.",
+                        "Máximo de caracteres (por omisión 20000); la respuesta dice desde dónde seguir.")});
     let read_only = json!({"readOnlyHint": true, "openWorldHint": false});
     // Escriben un archivo nuevo y nunca tocan el original.
     let writes_new = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false});
@@ -425,9 +538,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "path": path,
-                    "languages": {"type": "string", "description": lang::pick(
-                        "Tesseract languages joined with +, e.g. spa+eng. Defaults to the app setting. See ocr_languages.",
-                        "Idiomas de Tesseract unidos con +, p. ej. spa+eng. Por omisión, el de los ajustes de la app. Ver ocr_languages.")},
+                    "languages": languages,
                     "force": {"type": "boolean", "description": lang::pick(
                         "Run OCR even if the PDF already has text.", "Hacer OCR aunque el PDF ya tenga texto.")},
                     "output_dir": {"type": "string", "description": lang::pick(
@@ -443,20 +554,39 @@ fn tools() -> Value {
             "annotations": writes_new,
         },
         {
+            "name": "ocr_text",
+            "title": lang::pick("Read a scan", "Leer un escaneo"),
+            "description": lang::pick(
+                "Runs OCR (Tesseract, on this computer) on a scanned PDF or an image and only returns the text, by page range: it creates no files. In a PDF, pages that already have text are read as they are and only the scanned ones go through OCR (ocrPages says how many). Use ocr_file instead to get a searchable PDF.",
+                "Hace OCR (Tesseract, en este equipo) de un PDF escaneado o una imagen y sólo devuelve el texto, por rango de páginas: no crea ningún archivo. En un PDF, las páginas que ya tienen texto se leen tal cual y sólo las escaneadas pasan por el OCR (ocrPages dice cuántas). Para obtener un PDF buscable usa ocr_file."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": path,
+                    "languages": languages,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                    "max_chars": page_max_chars,
+                    "force": {"type": "boolean", "description": lang::pick(
+                        "Run OCR even on pages that already have text.", "Hacer OCR también de las páginas que ya tienen texto.")},
+                },
+                "required": ["path"],
+            },
+            "annotations": read_only,
+        },
+        {
             "name": "extract_text",
             "title": lang::pick("Read text", "Leer texto"),
             "description": lang::pick(
-                "Reads the text layer of a PDF by page range, or a .txt file. Use it to read long documents in parts, or PDFs that already have text (no OCR needed). If the pages have no text, the PDF is a scan: use ocr_file.",
-                "Lee la capa de texto de un PDF por rango de páginas, o un .txt. Úsala para leer documentos largos por partes o PDF que ya tienen texto (sin OCR). Si las páginas no tienen texto, el PDF es un escaneo: usa ocr_file."),
+                "Reads the text layer of a PDF by page range, or a .txt file. Use it to read long documents in parts, or PDFs that already have text (no OCR needed). If the pages have no text, the PDF is a scan: use ocr_text or ocr_file.",
+                "Lee la capa de texto de un PDF por rango de páginas, o un .txt. Úsala para leer documentos largos por partes o PDF que ya tienen texto (sin OCR). Si las páginas no tienen texto, el PDF es un escaneo: usa ocr_text u ocr_file."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": lang::pick("Absolute path of the PDF or .txt.", "Ruta absoluta del PDF o el .txt.")},
-                    "start_page": {"type": "integer", "description": lang::pick("First page (1-based, default 1).", "Primera página (desde 1, por omisión 1).")},
-                    "end_page": {"type": "integer", "description": lang::pick("Last page (default: the last one).", "Última página (por omisión, la última).")},
-                    "max_chars": {"type": "integer", "description": lang::pick(
-                        "Maximum characters to return (default 20000); the response says where to continue.",
-                        "Máximo de caracteres (por omisión 20000); la respuesta dice desde dónde seguir.")},
+                    "start_page": start_page,
+                    "end_page": end_page,
+                    "max_chars": page_max_chars,
                 },
                 "required": ["path"],
             },
@@ -518,4 +648,30 @@ fn tools() -> Value {
             "annotations": read_only,
         },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junta_paginas_enteras_hasta_el_maximo() {
+        let mut b = Blocks::new(60);
+        assert!(b.push(3, " áéí \n"));
+        assert!(b.push(4, ""));
+        assert!(!b.push(5, &"x".repeat(40)));
+        let v = b.into_json(Path::new("/a.pdf"), 9, 3);
+        assert_eq!(
+            (v["fromPage"].as_u64(), v["toPage"].as_u64()),
+            (Some(3), Some(4))
+        );
+        assert_eq!(v["truncated"], true);
+        assert!(v["next"].as_str().unwrap().contains("start_page = 5"));
+        assert!(v["text"].as_str().unwrap().contains("áéí"));
+
+        // Una página más larga que el máximo se entrega entera: si no, nunca se avanzaría.
+        let mut b = Blocks::new(10);
+        assert!(b.push(1, &"x".repeat(40)));
+        assert!(!b.truncated && b.has_text);
+    }
 }

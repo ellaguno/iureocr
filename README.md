@@ -144,6 +144,7 @@ computer.
 | Tool | What it does |
 | --- | --- |
 | `ocr_file` | OCR a scanned PDF or an image; writes the searchable PDF and the `.txt` next to the original and returns the text |
+| `ocr_text` | OCR that only returns the text, by page range: it creates no files. In a mixed PDF only the scanned pages go through OCR |
 | `extract_text` | Reads a PDF's text layer by page range (or a `.txt`), for long documents |
 | `pdf_info` | Pages, sizes and whether the PDF already has text |
 | `render_page` | A page as an image, so the model can see signatures, stamps or tables |
