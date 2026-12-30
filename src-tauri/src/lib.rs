@@ -412,17 +412,10 @@ async fn pdf_session_start(path: String) -> Result<String, String> {
 
 /// Guarda la sesión como copia o encima del original (`replace`); devuelve la ruta.
 #[tauri::command]
-async fn pdf_session_save(
-    session: String,
-    original: String,
-    replace: bool,
-) -> Result<String, String> {
+async fn pdf_session_save(session: String, original: String, replace: bool) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let out = pdf::session_save(Path::new(&session), Path::new(&original), replace)?;
-        log::info!(
-            "PDF editado guardado en {} (reemplazar={replace})",
-            out.display()
-        );
+        log::info!("PDF editado guardado en {} (reemplazar={replace})", out.display());
         Ok(out.to_string_lossy().into_owned())
     })
     .await
@@ -447,11 +440,7 @@ async fn pdf_edit_pages(
     session_edit(session, move |input, out| {
         let t = std::time::Instant::now();
         let (_, n) = pdf::edit(input, &op, &pages, degrees, Some(out))?;
-        log::info!(
-            "PDF {op} en sesión {} ({n} páginas, {:?})",
-            input.display(),
-            t.elapsed()
-        );
+        log::info!("PDF {op} en sesión {} ({n} páginas, {:?})", input.display(), t.elapsed());
         Ok(PdfEditResult {
             path: input.to_string_lossy().into_owned(),
             pages: n,

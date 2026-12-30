@@ -34,13 +34,8 @@ fn save(doc: &Document, output: &Path) -> Result<()> {
             "No se pudo escribir el PDF: {e}"
         ))
     })?;
-    std::fs::write(output, bytes).with_context(|| {
-        tr!(
-            "Could not write {}",
-            "No se pudo escribir {}",
-            output.display()
-        )
-    })
+    std::fs::write(output, bytes)
+        .with_context(|| tr!("Could not write {}", "No se pudo escribir {}", output.display()))
 }
 
 /// Fecha PDF (`D:AAAAMMDDHHmmSS+HH'mm'`).
@@ -142,9 +137,7 @@ fn unpack_jpegs(
     refs.dedup();
     let mut originals = Vec::new();
     for r in refs {
-        let pdfcraft_cos::Object::Stream(s) = &*doc.get(r) else {
-            continue;
-        };
+        let pdfcraft_cos::Object::Stream(s) = &*doc.get(r) else { continue };
         // Un /Decode (JPEG CMYK de Adobe, invertido) cambiaría el sentido de los valores:
         // se deja como está y PdfCraft quitará la imagen entera, que es lo seguro.
         if s.dict.contains(b"Decode") {
@@ -176,10 +169,7 @@ fn unpack_jpegs(
         dict.set(b"ColorSpace".to_vec(), pdfcraft_cos::Object::name(cs));
         dict.set(WAS_JPEG.to_vec(), pdfcraft_cos::Object::Bool(true));
         originals.push((r, s.clone()));
-        doc.set(
-            r,
-            pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(dict, &data)),
-        );
+        doc.set(r, pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(dict, &data)));
     }
     originals
 }
@@ -196,15 +186,11 @@ fn repack_jpegs(
     }
     let marked: Vec<_> = doc
         .scan_objects()
-        .filter(
-            |(_, o)| matches!(&**o, pdfcraft_cos::Object::Stream(s) if s.dict.contains(WAS_JPEG)),
-        )
+        .filter(|(_, o)| matches!(&**o, pdfcraft_cos::Object::Stream(s) if s.dict.contains(WAS_JPEG)))
         .map(|(r, _)| r)
         .collect();
     for r in marked {
-        let pdfcraft_cos::Object::Stream(s) = &*doc.get(r) else {
-            continue;
-        };
+        let pdfcraft_cos::Object::Stream(s) = &*doc.get(r) else { continue };
         let (w, h) = (
             s.dict.int(b"Width").unwrap_or(0) as u32,
             s.dict.int(b"Height").unwrap_or(0) as u32,
@@ -227,10 +213,7 @@ fn repack_jpegs(
         dict.remove(b"Length");
         dict.remove(b"DecodeParms");
         dict.set(b"Filter".to_vec(), pdfcraft_cos::Object::name("DCTDecode"));
-        doc.set(
-            r,
-            pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(dict, jpeg)),
-        );
+        doc.set(r, pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(dict, jpeg)));
     }
     Ok(())
 }
@@ -281,8 +264,12 @@ pub fn redact(input: &Path, areas: &[RedactArea], output: &Path) -> Result<Redac
         )
         .map_err(|e| anyhow!("{e}"))?;
     }
-    let report = pdfcraft_redact::apply(&mut doc, None)
-        .map_err(|e| anyhow!(tr!("Could not redact: {e}", "No se pudo testar: {e}")))?;
+    let report = pdfcraft_redact::apply(&mut doc, None).map_err(|e| {
+        anyhow!(tr!(
+            "Could not redact: {e}",
+            "No se pudo testar: {e}"
+        ))
+    })?;
     repack_jpegs(&mut doc, originals)?;
     save(&doc, output)?;
     Ok(RedactResult {
@@ -341,10 +328,7 @@ pub fn bates(input: &Path, o: &BatesOptions, output: &Path) -> Result<BatesResul
     let mut doc = open(input)?;
     let count = pdfcraft_model::pages(&doc).len();
     if count == 0 {
-        return Err(anyhow!(tr!(
-            "The PDF has no pages",
-            "El PDF no tiene páginas"
-        )));
+        return Err(anyhow!(tr!("The PDF has no pages", "El PDF no tiene páginas")));
     }
     let digits = o.digits.clamp(1, 15);
     let mut hf = pdfcraft_edit::HeaderFooter {
@@ -404,13 +388,7 @@ mod tests {
         for o in offs {
             out.extend(format!("{o:010} 00000 n \n").bytes());
         }
-        out.extend(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
-                objs.len() + 1
-            )
-            .bytes(),
-        );
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).bytes());
         Document::open(Arc::new(out)).unwrap()
     }
 
@@ -453,28 +431,14 @@ mod tests {
         obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>");
         obj(&mut out, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
         obj(&mut out, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>");
-        obj(
-            &mut out,
-            &[
-                format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(),
-                content,
-                b"\nendstream",
-            ]
-            .concat(),
-        );
+        obj(&mut out, &[format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat());
         obj(&mut out, &[format!("<< /Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n", jpeg.len()).as_bytes(), &jpeg, b"\nendstream"].concat());
         let x = out.len();
         out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).bytes());
         for o in &offs {
             out.extend(format!("{o:010} 00000 n \n").bytes());
         }
-        out.extend(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
-                offs.len() + 1
-            )
-            .bytes(),
-        );
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", offs.len() + 1).bytes());
         Document::open(Arc::new(out)).unwrap()
     }
 
@@ -483,42 +447,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("iureocr-jpeg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("escaneo.pdf");
-        std::fs::write(
-            &input,
-            write_full(&escaneo_jpeg(), &SaveOptions::default()).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&input, write_full(&escaneo_jpeg(), &SaveOptions::default()).unwrap()).unwrap();
 
         // Mitad superior izquierda de la página.
         let out = dir.join("testado.pdf");
-        let r = redact(
-            &input,
-            &[RedactArea {
-                page: 0,
-                rect: [0.0, 0.0, 0.5, 0.5],
-            }],
-            &out,
-        )
-        .unwrap();
+        let r = redact(&input, &[RedactArea { page: 0, rect: [0.0, 0.0, 0.5, 0.5] }], &out).unwrap();
         assert_eq!(r.images, 1);
         let doc = open(&out).unwrap();
         let page = &pdfcraft_model::pages(&doc)[0];
         let imgs = jpeg_images(&doc, page);
-        assert_eq!(
-            imgs.len(),
-            1,
-            "la página sigue teniendo su escaneo, en JPEG"
-        );
-        let pdfcraft_cos::Object::Stream(s) = &*doc.get(imgs[0]) else {
-            panic!()
-        };
+        assert_eq!(imgs.len(), 1, "la página sigue teniendo su escaneo, en JPEG");
+        let pdfcraft_cos::Object::Stream(s) = &*doc.get(imgs[0]) else { panic!() };
         assert!(!s.dict.contains(WAS_JPEG));
         let px = image::load_from_memory(&s.raw).unwrap().to_luma8();
         assert!(px.get_pixel(40, 40)[0] < 30, "bajo la marca: negro");
-        assert!(
-            px.get_pixel(160, 160)[0] > 170,
-            "fuera de la marca: intacto"
-        );
+        assert!(px.get_pixel(160, 160)[0] > 170, "fuera de la marca: intacto");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -527,42 +470,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("iureocr-editar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("doc.pdf");
-        std::fs::write(
-            &input,
-            write_full(&pdf(0), &SaveOptions::default()).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&input, write_full(&pdf(0), &SaveOptions::default()).unwrap()).unwrap();
 
         // "SECRETO" está en y≈50 de 100, x 20–60 de 200.
         let out = dir.join("testado.pdf");
-        let r = redact(
-            &input,
-            &[RedactArea {
-                page: 0,
-                rect: [0.05, 0.4, 0.5, 0.6],
-            }],
-            &out,
-        )
-        .unwrap();
+        let r = redact(&input, &[RedactArea { page: 0, rect: [0.05, 0.4, 0.5, 0.6] }], &out).unwrap();
         assert_eq!((r.areas, r.glyphs), (1, 7));
         let bytes = std::fs::read(&out).unwrap();
         let doc = Document::open(Arc::new(bytes.clone())).unwrap();
         assert!(pdfcraft_redact::marks(&doc).is_empty());
         assert!(!bytes.windows(7).any(|w| w == b"SECRETO"));
 
-        let o = BatesOptions {
-            prefix: "EXP-".into(),
-            suffix: String::new(),
-            digits: 4,
-            start: 7,
-            position: 5,
-            font_size: 9.0,
-        };
+        let o = BatesOptions { prefix: "EXP-".into(), suffix: String::new(), digits: 4, start: 7, position: 5, font_size: 9.0 };
         let b = bates(&out, &o, &dir.join("bates.pdf")).unwrap();
-        assert_eq!(
-            (b.first.as_str(), b.last.as_str(), b.pages),
-            ("EXP-0007", "EXP-0007", 1)
-        );
+        assert_eq!((b.first.as_str(), b.last.as_str(), b.pages), ("EXP-0007", "EXP-0007", 1));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+
