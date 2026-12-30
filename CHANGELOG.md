@@ -5,6 +5,8 @@ versiones, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [0.6.3] — 2026-12-30
+
 ### Añadido
 
 - **`ocr_text` (MCP): leer un escaneo sin crear archivos.** Devuelve sólo el texto,
